@@ -1,0 +1,240 @@
+// layout.csl: PE strip
+
+// Architecture: 1×P strip of PEs.
+// Edge-balanced partitioning: each PE owns a contiguous range of vertices
+// PE p owns global vertices [partition_bounds[p], partition_bounds[p+1]).
+// VERTICES_PER_PE is the MAX across all PEs (for array sizing).
+//
+// Compile Instructions:
+//   cslc layout.csl \
+//     --fabric-dims=<P+7>,3 \
+//     --fabric-offsets=4,1 \
+//     --params=P:<p>,VERTICES_PER_PE:<v>,BATCH_SIZE:<b>,MAX_LOCAL_EDGES:<e>,MAX_REMOTE_EDGES:<r> \
+//     --memcpy --channels=1 \
+//     -o out
+//
+// 
+//   To avoid CSL's "same color from multiple input directions" rule, each PE uses
+//   different colors for OUT (originate) vs IN (receive). We alternate by PE
+//   parity so only 2 colors per direction are needed.
+//
+// To avoid clashing on the Color:
+//   PE p (even) sends east on  C_NET_E_EVEN, receives east from p-1 on C_NET_E_ODD
+//   PE p (odd)  sends east on  C_NET_E_ODD,  receives east from p-1 on C_NET_E_EVEN
+//   (same scheme mirrored for west, and again for both reduce directions).
+
+
+
+param P:               i32;  // number of PEs (= rectangle width)
+param VERTICES_PER_PE: i32;  // max vertices any single PE owns
+param BATCH_SIZE:      i32;  // B — number of simultaneous BFS instances
+param MAX_LOCAL_EDGES:  i32;  // max total edges across all local vertices of any PE
+param MAX_REMOTE_EDGES: i32;  // max remote-neighbor count across all local vertices of any PE
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = P,
+    .height = 1,
+});
+
+// 8 global colors: 2 per direction, alternated by PE parity.
+// Skip color IDs 9 and 10 because pe.csl uses local_task_id 9 (exit_task)
+// and 10 (advance_task), and on WSE-2 @get_data_task_id(color) derives the
+// task ID from the color number — using the same numeric ID would collide.
+const C_NET_E_EVEN: color = @get_color(4);
+const C_NET_E_ODD:  color = @get_color(5);
+const C_NET_W_EVEN: color = @get_color(6);
+const C_NET_W_ODD:  color = @get_color(7);
+const C_RED_E_EVEN: color = @get_color(8);
+const C_RED_E_ODD:  color = @get_color(11);
+const C_RED_W_EVEN: color = @get_color(12);
+const C_RED_W_ODD:  color = @get_color(13);
+
+
+
+layout
+{
+    @set_rectangle(P, 1);
+
+    for (@range(i32, P)) |px|
+    {
+        const last_x:  bool = (px == P - 1);
+        const first_x: bool = (px == 0);
+        const is_even: bool = ((px % 2) == 0);
+
+        // Per-PE OUT/IN colors based on parity
+        const my_NET_E_OUT = if (is_even) C_NET_E_EVEN else C_NET_E_ODD;
+        const my_NET_E_IN  = if (is_even) C_NET_E_ODD  else C_NET_E_EVEN;
+        const my_NET_W_OUT = if (is_even) C_NET_W_EVEN else C_NET_W_ODD;
+        const my_NET_W_IN  = if (is_even) C_NET_W_ODD  else C_NET_W_EVEN;
+        const my_RED_E_OUT = if (is_even) C_RED_E_EVEN else C_RED_E_ODD;
+        const my_RED_E_IN  = if (is_even) C_RED_E_ODD  else C_RED_E_EVEN;
+        const my_RED_W_OUT = if (is_even) C_RED_W_EVEN else C_RED_W_ODD;
+        const my_RED_W_IN  = if (is_even) C_RED_W_ODD  else C_RED_W_EVEN;
+
+        @set_tile_code(px, 0, "pe.csl", .{
+            .memcpy_params    = memcpy.get_params(px),
+            .P                = P,
+            .VERTICES_PER_PE  = VERTICES_PER_PE,
+            .BATCH_SIZE       = BATCH_SIZE,
+            .MAX_LOCAL_EDGES  = MAX_LOCAL_EDGES,
+            .MAX_REMOTE_EDGES = MAX_REMOTE_EDGES,
+            .my_pe_x          = px,
+            .C_NET_E_OUT      = my_NET_E_OUT,
+            .C_NET_E_IN       = my_NET_E_IN,
+            .C_NET_W_OUT      = my_NET_W_OUT,
+            .C_NET_W_IN       = my_NET_W_IN,
+            .C_RED_E_OUT      = my_RED_E_OUT,
+            .C_RED_E_IN       = my_RED_E_IN,
+            .C_RED_W_OUT      = my_RED_W_OUT,
+            .C_RED_W_IN       = my_RED_W_IN,
+        });
+
+        // ---------------- C_NET_E_EVEN --------------
+        // Even PEs are OUT (originate east); odd PEs are IN (receive from west).
+        if (is_even)
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_NET_E_EVEN, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+            }
+        }
+        else
+        {
+            // Odd PE — IN side. (PE 0 is always even, so we never need first_x guard here.)
+            @set_color_config(px, 0, C_NET_E_EVEN, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+        }
+
+
+
+        // ---------------- C_NET_E_ODD ----------------
+        // Odd PEs are OUT; even PEs are IN. Skip IN config on PE 0 (no west neighbor).
+        if (!is_even)
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_NET_E_ODD, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+            }
+        }
+        else
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_NET_E_ODD, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+            }
+        }
+
+        // ---------------- C_NET_W_EVEN --------------
+        // Even PEs are OUT (originate west); odd PEs are IN (receive from east).
+        if (is_even)
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_NET_W_EVEN, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+            }
+        }
+        else
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_NET_W_EVEN, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+            }
+        }
+
+
+
+        // ---------------- C_NET_W_ODD -------------
+        if (!is_even)
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_NET_W_ODD, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+            }
+        }
+        else
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_NET_W_ODD, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+            }
+        }
+
+        // ---------------- C_RED_E_EVEN --------------
+        if (is_even)
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_RED_E_EVEN, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+            }
+        }
+        else
+        {
+            @set_color_config(px, 0, C_RED_E_EVEN, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+        }
+
+        // ---------------- C_RED_E_ODD --------------
+        if (!is_even)
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_RED_E_ODD, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+            }
+        }
+        else
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_RED_E_ODD, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+            }
+        }
+
+        // ---------------- C_RED_W_EVEN ------------------------
+        if (is_even)
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_RED_W_EVEN, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+            }
+        }
+        else
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_RED_W_EVEN, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+            }
+        }
+
+
+        // ---------------- C_RED_W_ODD ----------------
+        if (!is_even)
+        {
+            if (!first_x)
+            {
+                @set_color_config(px, 0, C_RED_W_ODD, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+            }
+        }
+        else
+        {
+            if (!last_x)
+            {
+                @set_color_config(px, 0, C_RED_W_ODD, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+            }
+        }
+    }
+
+
+    @export_name("pe_base_id",          [*]i32, true);
+    @export_name("pe_num_vertices",     [*]i32, true);
+    @export_name("partition_bounds",    [*]i32, true);
+    @export_name("row_ptr",             [*]i32, true);
+    @export_name("col_idx",             [*]i32, true);
+    @export_name("remote_succ_ids",     [*]i32, true);
+    @export_name("remote_succ_count",   [*]i32, true);
+    @export_name("remote_pred_ids",     [*]i32, true);
+    @export_name("remote_pred_count",   [*]i32, true);
+    @export_name("remote_nbr_idx",      [*]i32, true);
+    @export_name("src_ids",             [*]i32, true);
+    @export_name("bc",                  [*]f32, false);
+
+    @export_name("run_init",  fn()void);
+    @export_name("run_batch", fn()void);
+}

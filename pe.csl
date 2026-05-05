@@ -1,0 +1,1661 @@
+// PE code for parallel Betweenness Centrality on Cerebras CSL.
+
+param memcpy_params:    comptime_struct;
+param P:                i32;
+param VERTICES_PER_PE:  i32;
+param BATCH_SIZE:       i32;
+param MAX_LOCAL_EDGES:  i32;
+param MAX_REMOTE_EDGES: i32;
+param my_pe_x:          i32;
+
+// Per-PE OUT (originate) and IN (receive) colors. ensures OUT and IN are different physical colors so the same
+// router never has the same color coming from multiple input directions.
+param C_NET_E_OUT: color;
+param C_NET_E_IN:  color;
+param C_NET_W_OUT: color;
+param C_NET_W_IN:  color;
+param C_RED_E_OUT: color;
+param C_RED_E_IN:  color;
+param C_RED_W_OUT: color;
+param C_RED_W_IN:  color;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+
+
+// ----------------------------------------------------------
+// Queues
+// -------------------------------------------------------------------------
+const iq_net_e: input_queue = @get_input_queue(2);
+const iq_net_w: input_queue = @get_input_queue(3);
+const iq_red_e: input_queue = @get_input_queue(4);
+const iq_red_w: input_queue = @get_input_queue(5);
+
+const oq_net_e: output_queue = @get_output_queue(2);
+const oq_net_w: output_queue = @get_output_queue(3);
+const oq_red_e: output_queue = @get_output_queue(4);
+const oq_red_w: output_queue = @get_output_queue(5);
+
+// Dedicated relay output queues. The software relay path (net_*_relay_word)
+// uses a sync @mov32; the originator flush path (flush_east/flush_west) uses
+// async @fmovs. If both share the same output queue, the sync op can stall
+// (or interleave) behind the in-flight async op, deadlocking multi-hop
+// traffic (PE 0 -> PE 2/3, etc). Give the relay path its own queues that
+// share the OUT color but are separate at the queue level.
+const oq_net_e_relay: output_queue = @get_output_queue(0);
+const oq_net_w_relay: output_queue = @get_output_queue(1);
+
+// -----------------------------------------------------------------
+// Task IDs: On wse-2 data tasks are mapped to ques, on wse-3, they are  mapped to colors
+// Define and Assign data tasks to colors or input ques
+// -------------------------------------------------------------------------
+const net_e_task_id: data_task_id =
+    if      (@is_arch("wse2")) @get_data_task_id(C_NET_E_IN)
+    else if (@is_arch("wse3")) @get_data_task_id(iq_net_e);
+const net_w_task_id: data_task_id =
+    if      (@is_arch("wse2")) @get_data_task_id(C_NET_W_IN)
+    else if (@is_arch("wse3")) @get_data_task_id(iq_net_w);
+const red_e_task_id: data_task_id =
+    if      (@is_arch("wse2")) @get_data_task_id(C_RED_E_IN)
+    else if (@is_arch("wse3")) @get_data_task_id(iq_red_e);
+const red_w_task_id: data_task_id =
+    if      (@is_arch("wse2")) @get_data_task_id(C_RED_W_IN)
+    else if (@is_arch("wse3")) @get_data_task_id(iq_red_w);
+
+const exit_task_id:    local_task_id = @get_local_task_id(9);
+const advance_task_id: local_task_id = @get_local_task_id(10);
+
+
+
+// ------------------------------------------------------------------
+// Message tags
+// -------------------------------------------------------------------------
+const TAG_SIGMA: i32 = 1;
+const TAG_DELTA: i32 = 2;
+const TAG_SFWD:  i32 = 3;
+const TAG_SREV:  i32 = 4;
+
+
+// ------------------------------------------------------------------
+// State machine phases
+// -------------------------------------------------------------------------
+const PH_IDLE:           i32 = 0;
+const PH_FWD_FLUSH_E:    i32 = 1;
+const PH_FWD_FLUSH_W:    i32 = 2;
+const PH_FWD_SENT_E:     i32 = 3;
+const PH_FWD_SENT_W:     i32 = 4;
+const PH_FWD_WAIT_SENT:  i32 = 5;
+const PH_REDUCE_P1:      i32 = 6;
+const PH_REDUCE_P2:      i32 = 7;
+const PH_REV_FLUSH_E:    i32 = 8;
+const PH_REV_FLUSH_W:    i32 = 9;
+const PH_REV_SENT_E:     i32 = 10;
+const PH_REV_SENT_W:     i32 = 11;
+const PH_REV_WAIT_SENT:  i32 = 12;
+const PH_RBAR_P1:        i32 = 13;
+const PH_RBAR_P2:        i32 = 14;
+const PH_FWD_COMPUTE:    i32 = 15;
+const PH_REV_COMPUTE:    i32 = 16;
+
+var sm_phase: i32 = PH_IDLE;
+
+// ------------------------------------------------------------------
+// Edge-balanced partition data (uploaded by host once)
+// -------------------------------------------------------------------------
+var pe_base_id:      [1]i32 = @zeros([1]i32);   // Array of single element: The first global vertex id held by the current PE
+var pe_num_vertices: [1]i32 = @zeros([1]i32);   // Number of vertices held by the current PE
+var partition_bounds: [P + 1]i32;   // partition_bounds is the global vertex partition: one integer boundary per PE. partition_bounds[i] holds the starting vertex for PE i.
+
+
+
+// ------------------------------------------------------------------
+// Graph topology, all the CSR stuff related to the graph (uploaded by host once)
+// -------------------------------------------------------------------------
+var row_ptr: [VERTICES_PER_PE + 1]i32;
+var col_idx: [MAX_LOCAL_EDGES]i32;
+var remote_succ_ids:   [P]i32;
+var remote_succ_count: [1]i32 = @zeros([1]i32);     // Initialize with 0, will be written by host when load
+var remote_pred_ids:   [P]i32;
+var remote_pred_count: [1]i32 = @zeros([1]i32);
+var remote_nbr_idx: [MAX_LOCAL_EDGES]i32;
+
+
+
+
+// ------------------------------------------------------------------
+// BFS / BC state: sigma, level, delta: One array of VERTICES_PER_PE, per each batch
+// -------------------------------------------------------------------------
+var sigma: [BATCH_SIZE * VERTICES_PER_PE]f32;
+var level: [BATCH_SIZE * VERTICES_PER_PE]i32;
+var delta: [BATCH_SIZE * VERTICES_PER_PE]f32;
+var bc:    [VERTICES_PER_PE]f32;
+
+// These arrays used in reverse pass RBFS
+var recv_sigma_w: [BATCH_SIZE * MAX_REMOTE_EDGES]f32;
+var recv_delta_w: [BATCH_SIZE * MAX_REMOTE_EDGES]f32;
+
+
+var new_vertex_found: [BATCH_SIZE]i32;
+var local_max_level:  [BATCH_SIZE]i32;
+var fwd_sentinel_count: i32 = 0;
+var rev_sentinel_count: i32 = 0;
+
+var reduce_buf:      [2 * BATCH_SIZE]i32;
+var reduce_recv_buf: [2 * BATCH_SIZE]i32;
+var red_e_recv_idx: i32 = 0;
+var reduce_chunk_ready: i32 = 0;
+
+var global_max_dist: [BATCH_SIZE]i32;
+var src_ids: [BATCH_SIZE]i32;
+var current_level: i32 = 0;
+var any_found: i32 = 0;
+var reverse_level: i32 = 0;
+
+var fwd_sent_flushed: i32 = 0;
+var rev_sent_flushed: i32 = 0;
+
+
+// ------------------------------------------------------------------
+// Exported symbol pointers
+// -------------------------------------------------------------------------
+var sym_pe_base_id:        [*]i32 = &pe_base_id;
+var sym_pe_num_vertices:   [*]i32 = &pe_num_vertices;
+var sym_partition_bounds:  [*]i32 = &partition_bounds;
+var sym_row_ptr:           [*]i32 = &row_ptr;
+var sym_col_idx:           [*]i32 = &col_idx;
+var sym_remote_succ_ids:   [*]i32 = &remote_succ_ids;
+var sym_remote_succ_count: [*]i32 = &remote_succ_count;
+var sym_remote_pred_ids:   [*]i32 = &remote_pred_ids;
+var sym_remote_pred_count: [*]i32 = &remote_pred_count;
+var sym_remote_nbr_idx:    [*]i32 = &remote_nbr_idx;
+var sym_src_ids:           [*]i32 = &src_ids;
+const sym_bc:              [*]f32 = &bc;
+
+// ------------------------------------------------------------------
+// Fixed-size flush buffers : small enough to fit any graph on hardware.
+// Compute functions pause and flush when a buffer nears capacity.
+// -------------------------------------------------------------------------
+const FLUSH_BUF: i32 = 256;
+
+var east_buf: [FLUSH_BUF]f32 = @zeros([FLUSH_BUF]f32);
+var west_buf: [FLUSH_BUF]f32 = @zeros([FLUSH_BUF]f32);
+var east_len: i32 = 0;
+var west_len: i32 = 0;
+
+// Reduce async send buffer
+var reduce_send_f32: [2 * BATCH_SIZE]f32 = @zeros([2 * BATCH_SIZE]f32);     // A float32 array of 2*BATCH_SIZE , initialized with 0. We can only send f32 messages
+
+// A DSD: Read 2 * BATCH_SIZE words from reduce_send_f32[]
+const reduce_send_dsd = @get_dsd(mem1d_dsd, .{
+    .tensor_access = |i|{2 * BATCH_SIZE} -> reduce_send_f32[i],
+});
+
+
+// Single-word scratch buffers for relay sends. @mov32 requires a memory DSD as source (cannot send a raw scalar),
+// so each relay function writes the word here first, then sends via the DSD.
+// Separate buffers per direction so east and west relay paths cannot conflict each other.
+var tx_net_task_e: [1]u32 = @zeros([1]u32);       // scratch for east network relay
+const dsd_tx_net_task_e = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tx_net_task_e[i] });       // DSD over tx_net_task_e[0]. Wrap over mem1d_dsd
+var tx_net_task_w: [1]u32 = @zeros([1]u32);       // scratch for west network relay
+const dsd_tx_net_task_w = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tx_net_task_w[i] });       // DSD over tx_net_task_w[0]
+var tx_red_w_task: [1]u32 = @zeros([1]u32);       // scratch for west reduction relay
+const dsd_tx_red_w_task = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tx_red_w_task[i] });       // DSD over tx_red_w_task[0]
+
+var red_w_recv_idx: i32 = 0;
+
+
+
+
+// ------------------------------------------------------------------
+// Header packing: bits 31–24 : tag (8 bits);    bits 23–16 : dest_pe (8 bits);    bits 15–8 n_total (8 bits);    bits  7–0: (empty, zero) (8 bits)
+// -------------------------------------------------------------------------
+fn pack_net_w0(tag: i32, dest_pe: i32, n_total: i32) u32 {
+    return (@as(u32, tag) << 24) | (@as(u32, dest_pe) << 16) | (@as(u32, n_total) << 8);
+}
+
+
+
+// ------------------------------------------------------------------
+// Buffering helpers — append words to east_buf / west_buf
+// East-buffer: Words waiting to be sent to the east buffer
+// -------------------------------------------------------------------------
+
+// Cast integer v to float, and append to east buffer
+fn buf_east_u32(v: u32) void {
+    east_buf[east_len] = @bitcast(f32, v);
+    east_len += 1;
+}
+
+// Cast integer v to float, and append to west buffer
+fn buf_west_u32(v: u32) void {
+    west_buf[west_len] = @bitcast(f32, v);
+    west_len += 1;
+}
+
+fn buffer_sigma_msg(dest_x: i32, b: i32, w: i32, sigma_val: f32) void 
+{
+    if (dest_x == my_pe_x) { return; }
+    
+    const w0  = pack_net_w0(TAG_SIGMA, dest_x, 3);
+    const hdr = (@as(u32, b) << 24) | (@as(u32, w) & @as(u32, 0x00FFFFFF));
+    const su  = @bitcast(u32, sigma_val);
+    // Trace every outgoing sigma message during the forward pass.
+    // @printf("PE %d: TX SIGMA -> PE %d  b=%d w=%d sigma=%f  level=%d\n", my_pe_x, dest_x, b, w, sigma_val, current_level);
+    
+    // If dest_x is to the right of current pe: need to transmit to the right. Else transmit left.
+    if (dest_x > my_pe_x) 
+    {
+        buf_east_u32(w0); buf_east_u32(hdr); buf_east_u32(su);
+    } 
+    
+    else 
+    {
+        buf_west_u32(w0); buf_west_u32(hdr); buf_west_u32(su);
+    }
+}
+
+// Buffer 4 words needed to send a delta/sigma message . Form the words based on what is given in the inputs
+fn buffer_delta_msg(dest_x: i32, b: i32, w: i32, sigma_w: f32, delta_w: f32) void 
+{
+    if (dest_x == my_pe_x) { return; }
+    // Trace every outgoing delta message during the reverse pass.
+    // @printf("PE %d: TX DELTA -> PE %d  b=%d w=%d sigma_w=%f delta_w=%f  rev_lv=%d\n", my_pe_x, dest_x, b, w, sigma_w, delta_w, reverse_level);
+    const w0  = pack_net_w0(TAG_DELTA, dest_x, 4);      // Use the pack helper function to encode TAG_DELTA, dest_x, 4 into a single u32. 4 represents how many 32 bit words are sent in this packet, including the first header word
+    
+
+    // hdr: It packs the batch index 'b' into the top 8 bits and the global vertex-id 'w' into the bottom 24 bits of a single u32.
+    const hdr = (@as(u32, b) << 24) | (@as(u32, w) & @as(u32, 0x00FFFFFF));
+    
+    // Transmit to right: Add 4 words to east buffer: headers w0, hdr. And words sigma_w and delta_w
+    if (dest_x > my_pe_x) 
+    {
+        buf_east_u32(w0); 
+        buf_east_u32(hdr);
+        buf_east_u32(@bitcast(u32, sigma_w)); 
+        buf_east_u32(@bitcast(u32, delta_w));
+    } 
+    
+    else 
+    {
+        buf_west_u32(w0); 
+        buf_west_u32(hdr);
+        buf_west_u32(@bitcast(u32, sigma_w)); 
+        buf_west_u32(@bitcast(u32, delta_w));
+    }
+}
+
+
+// Function to buffer a sentinel message
+fn buffer_sentinel(tag: i32, dest_x: i32) void 
+{
+    if (dest_x == my_pe_x) { return; }
+    // Sentinel emit (tag 3 = forward end-of-level, tag 4 = reverse end-of-level).
+    // @printf("PE %d: TX SENTINEL tag=%d -> PE %d  fwd_lv=%d rev_lv=%d\n", my_pe_x, tag, dest_x, current_level, reverse_level);
+
+    const w0 = pack_net_w0(tag, dest_x, 2);     // Encode pack into a 32 bit word. 2 words will be sent in the message
+    
+    // Append a header and a 32 bit 0 word
+    if (dest_x > my_pe_x) 
+    {
+        buf_east_u32(w0); 
+        buf_east_u32(@as(u32, 0));
+    } 
+    else 
+    {
+        buf_west_u32(w0); 
+        buf_west_u32(@as(u32, 0));
+    }
+}
+
+
+
+// Max-extent DSDs — length modified at runtime via @set_dsd_length
+const east_mem_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{FLUSH_BUF} -> east_buf[i] });      // READS FLUSH_BUF number of words from east_buf
+const west_mem_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{FLUSH_BUF} -> west_buf[i] });      // READS FLUSH_BUF number of words from west_buf
+const east_fo_dsd  = @get_dsd(fabout_dsd, .{ .fabric_color = C_NET_E_OUT, .extent = FLUSH_BUF, .output_queue = oq_net_e });     // Fabric output: Send FLUSH_BUF number of words to fabric through the oq_net_e queue
+const west_fo_dsd  = @get_dsd(fabout_dsd, .{ .fabric_color = C_NET_W_OUT, .extent = FLUSH_BUF, .output_queue = oq_net_w });     // Fabric output: Send FLUSH_BUF number of words to fabric through the oq_net_w queue
+
+// ------------------------------------------------------------------
+// Async flush — sends east_buf or west_buf via @fmovs, activates advance_task
+// -------------------------------------------------------------------------
+
+// Flush the east_buffer to the fabric
+fn flush_east() void 
+{
+    // How many words are being dumped eastward at each flush boundary.
+    // @printf("PE %d: FLUSH_E  phase=%d east_len=%d\n", my_pe_x, sm_phase, east_len);
+    // if Nothing to send, just move state machine to next step
+    if (east_len == 0) 
+    {
+        @activate(advance_task_id);     // Move the state machine to the next state
+        return;
+    }
+
+    
+    const src = @set_dsd_length(east_mem_dsd, @as(u16, east_len));      // Creates a copy of east_mem_dsd with the length trimmed to east_len (the actual words queued) so @fmovs only sends valid data, not the full 256-word buffer.
+    const fo  = @set_dsd_length(east_fo_dsd,  @as(u16, east_len));      // Similar to above but for fabric out dsd: Trims east_fo_dsd to east_len words so the DMA sends exactly that many words onto the fabric, not the full 256-word extent.
+    @fmovs(fo, src, .{ .async = true, .activate = advance_task_id });   // Uses the 2 DSDs: src and fabric out: Streams east_len words from memory into the fabric. Happens asynchronously, once done, calls advance_task_id to move state machine forward
+}
+
+
+// Similar to flush_east: Flush the west_buffer to the fabric
+fn flush_west() void 
+{
+    if (west_len == 0) {
+        @activate(advance_task_id);
+        return;
+    }
+    const src = @set_dsd_length(west_mem_dsd, @as(u16, west_len));
+    const fo  = @set_dsd_length(west_fo_dsd,  @as(u16, west_len));
+    @fmovs(fo, src, .{ .async = true, .activate = advance_task_id });
+}
+
+
+// Bitcast the reduce_buf[] array to reduce_send_f32[].  (Convert each of the elements from i32 to f32)
+// Asynchronously transmit (2 * BATCH_SIZE) words from reduce_send_f32[] towards east through C_RED_E color, and advance state machine once done
+fn flush_reduce_east() void 
+{
+    for (@range(i32, 2 * BATCH_SIZE)) |i| 
+    {
+        reduce_send_f32[i] = @bitcast(f32, reduce_buf[i]);
+    }
+
+
+    const fo = @get_dsd(fabout_dsd, .{ .fabric_color = C_RED_E_OUT, .extent = 2 * BATCH_SIZE, .output_queue = oq_red_e });
+    @fmovs(fo, reduce_send_dsd, .{ .async = true, .activate = advance_task_id });
+}
+
+// Similar to above but for west
+fn flush_reduce_west() void 
+{
+    for (@range(i32, 2 * BATCH_SIZE)) |i| {
+        reduce_send_f32[i] = @bitcast(f32, reduce_buf[i]);
+    }
+    const fo = @get_dsd(fabout_dsd, .{ .fabric_color = C_RED_W_OUT, .extent = 2 * BATCH_SIZE, .output_queue = oq_red_w });
+    @fmovs(fo, reduce_send_dsd, .{ .async = true, .activate = advance_task_id });
+}
+
+
+// ------------------------------------------------------------------
+// Relay (data-task context, unidirectional — @mov32 is safe)
+// -------------------------------------------------------------------------
+
+// ******* Relay is currently only exercised for non-adjacent PE pairs *******
+// Stores word w into the east-relay scratch, then sends one word east on
+// C_NET_E_OUT via the dedicated relay queue oq_net_e_relay. The relay queue
+// is separate from oq_net_e (used by flush_east) so this sync @mov32 cannot
+// stall behind an in-flight async @fmovs from the originator path.
+
+// To forward word w one hop east (The word is meant for another PE, just passes through current PE)
+fn net_e_relay_word(w: u32) void 
+{
+    const fo = @get_dsd(fabout_dsd, .{ .fabric_color = C_NET_E_OUT, .extent = 1, .output_queue = oq_net_e_relay });     // Destination dsd. Send 1 word to fabric (fabout) through C_NET_E_OUT
+    tx_net_task_e[0] = w;   // Assign word w to one word buffer
+    @mov32(fo, dsd_tx_net_task_e);      // Send w from tx_net_task_e to fabric through fo
+}
+
+// Same as above but for west
+fn net_w_relay_word(w: u32) void 
+{
+    const fo = @get_dsd(fabout_dsd, .{ .fabric_color = C_NET_W_OUT, .extent = 1, .output_queue = oq_net_w_relay });
+    tx_net_task_w[0] = w;
+    @mov32(fo, dsd_tx_net_task_w);
+}
+
+// Forward reduction message west
+fn red_w_relay_word(w: u32) void 
+{
+    const fo = @get_dsd(fabout_dsd, .{ .fabric_color = C_RED_W_OUT, .extent = 1, .output_queue = oq_red_w });
+    tx_red_w_task[0] = w;
+    @mov32(fo, dsd_tx_red_w_task);
+}
+
+
+
+
+// ------------------------------------------------------------------
+// Partition lookup
+// -------------------------------------------------------------------------
+
+// Find owner PE that has the vertex w
+fn find_owner_pe(w: i32) i32 
+{
+    for (@range(i32, P)) |p| 
+    {
+        if (w < partition_bounds[p + 1]) 
+        {
+            return p;
+        }
+    }
+    return P - 1;
+}
+
+// ------------------------------------------------------------------
+// Sigma / Delta accumulation (called from dispatch)
+// -------------------------------------------------------------------------
+
+// For batch b and global vertex w, set BFS level of 'w' on first visit, then adds the incoming sigma into sigma[w] if w is on the next frontier (level == current_level + 1)
+fn proc_sigma_accum(hdr: u32, sigma_u: u32) void 
+{
+    // Extract batch index b, vertex ID w from header hdr
+    const b = @as(i32, hdr >> 24);
+    const w = @as(i32, hdr & @as(u32, 0x00FFFFFF)); 
+    const sigma_val = @bitcast(f32, sigma_u);   // Read as float
+    const local_w = w - pe_base_id[0];  // Offset global vertex by base-id, to get 0-indexed
+    
+    // level[b][local_w] : Check if node local_w of batch b has been discovered before
+    // If undiscovered, update the new level. Set new_vertex_found flag. Update local_max_level[b]
+    if (level[b * VERTICES_PER_PE + local_w] == -1) 
+    {
+        level[b * VERTICES_PER_PE + local_w] = current_level + 1;
+        new_vertex_found[b] = 1;
+
+        if (current_level + 1 > local_max_level[b]) 
+        {
+            local_max_level[b] = current_level + 1;
+        }
+    }
+
+    // For the newly discovered vertex that is in the next level, update sigma
+    if (level[b * VERTICES_PER_PE + local_w] == current_level + 1) 
+    {
+        sigma[b * VERTICES_PER_PE + local_w] += sigma_val;
+        // Remote sigma landed: log the new sigma value at vertex w.
+        // @printf("PE %d: RX SIGMA  b=%d w=%d  level=%d  sigma=%f\n", my_pe_x, b, w, current_level + 1, sigma[b * VERTICES_PER_PE + local_w]);
+    }
+}
+
+// Find which recv-buffer slot (slot 0..MAX_REMOTE_EDGES-1) is reserved for remote vertex w, or -1 if w is not a remote neighbor here.
+fn slot_for_global_neighbor(w: i32) i32 
+{
+    // Iterate all the vertices of the current PE, iterate all the edges of each of these vertices, 
+    // Find the edge that connects to vertex w. Return the precomputed slot index for that edge
+    // If that edge is not found, return -1
+    for (@range(i32, VERTICES_PER_PE)) |vi| 
+    {
+        const e_start = row_ptr[vi];
+        const e_end = row_ptr[vi + 1];
+        for (@range(i32, e_end - e_start)) |k| 
+        {
+            const e = e_start + k;
+            if (col_idx[e] == w) 
+            {
+                return remote_nbr_idx[e];
+            }
+        }
+    }
+    return -1;
+}
+
+
+// It decodes an incoming delta packet and buffers its (sigma, delta) for the correct batch and remote-neighbor slot.
+fn proc_delta_accum(hdr: u32, sigma_u: u32, delta_u: u32) void 
+{
+    // get b and w from hdr
+    const b = @as(i32, hdr >> 24);
+    const w = @as(i32, hdr & @as(u32, 0x00FFFFFF));
+    
+    const sigma_w = @bitcast(f32, sigma_u);
+    const delta_val = @bitcast(f32, delta_u);
+    const slot = slot_for_global_neighbor(w);   // Find slot number corresponding to this remote neighbor
+    
+    if (slot >= 0) 
+    {
+        // recv_sigma_w[b][slot]
+        recv_sigma_w[b * MAX_REMOTE_EDGES + slot] = sigma_w;
+        recv_delta_w[b * MAX_REMOTE_EDGES + slot] = delta_val;
+        // Incoming (sigma_w, delta_w) being slotted for accumulate_delta() to consume.
+        // @printf("PE %d: RX DELTA  b=%d w=%d slot=%d  sigma_w=%f delta_w=%f\n", my_pe_x, b, w, slot, sigma_w, delta_val);
+    }
+}
+
+
+
+// ------------------------------------------------------------------
+// Dispatch (called from recv tasks after full message assembled)
+// -------------------------------------------------------------------------
+var ne_rem: i32 = 0;
+var ne_rel: i32 = 0;
+var ne_tag: i32 = 0;
+var ne_pld: [3]u32;             // pld -- payload
+var ne_pld_len: i32 = 0;
+
+
+// Routes each parsed east-link packet by tag to either sigma/delta accumulation or forward/reverse sentinel synchronization updates.
+fn net_e_dispatch() void 
+{
+    if (ne_tag == TAG_SIGMA) 
+    {
+        proc_sigma_accum(ne_pld[0], ne_pld[1]);
+    } 
+    else if (ne_tag == TAG_DELTA) 
+    {
+        proc_delta_accum(ne_pld[0], ne_pld[1], ne_pld[2]);
+    } 
+    else if (ne_tag == TAG_SFWD) 
+    {
+        fwd_sentinel_count += 1;
+        check_fwd_sentinel_sync();
+    } 
+    else if (ne_tag == TAG_SREV) 
+    {
+        rev_sentinel_count += 1;
+        check_rev_sentinel_sync();
+    }
+}
+
+var nw_rem: i32 = 0;
+var nw_rel: i32 = 0;
+var nw_tag: i32 = 0;
+var nw_pld: [3]u32;
+var nw_pld_len: i32 = 0;
+
+// Similar to above
+fn net_w_dispatch() void 
+{
+    if (nw_tag == TAG_SIGMA) 
+    {
+        proc_sigma_accum(nw_pld[0], nw_pld[1]);
+    } 
+    else if (nw_tag == TAG_DELTA) 
+    {
+        proc_delta_accum(nw_pld[0], nw_pld[1], nw_pld[2]);
+    } 
+    else if (nw_tag == TAG_SFWD) 
+    {
+        fwd_sentinel_count += 1;
+        check_fwd_sentinel_sync();
+    } 
+    else if (nw_tag == TAG_SREV) 
+    {
+        rev_sentinel_count += 1;
+        check_rev_sentinel_sync();
+    }
+}
+
+
+// ------------------------------------------------------------------
+// Recv tasks (parse tagged streams, relay or dispatch)
+// -------------------------------------------------------------------------
+
+
+// Parse each incoming C_NET_E word as either a new packet header (set relay/destination, 
+// forward the header if needed, or dispatch if the packet is header-only) or as payload (forward or accumulate into ne_pld, then net_e_dispatch when a full local packet is assembled).
+task net_e_recv_task(data: u32) void 
+{
+    // ne_rem is the number of remaining messages to be received in the current packet
+
+
+    // if ne_rem == 0, current word 'data' is treated as packet header
+    if (ne_rem == 0) 
+    {
+        // Deconstruct the header bitwise
+        const n_tot = @as(i32, (data >> 8) & 0xFF);     // Total number of words in the payload 
+        const dest  = @as(i32, (data >> 16) & 0xFF);
+        ne_tag = @as(i32, (data >> 24) & 0xFF);
+        
+        // Need relay flag: 1 means this packets dest is not this PE, so forward it; 0 means this PE is the destination, so consume/dispatch it locally.
+        ne_rel = if (dest != my_pe_x) 1 else 0;     
+        
+        // Clear payload counter, so the next payload words (if any) are stored starting at ne_pld[0]
+        ne_pld_len = 0;
+
+        // ne_rel is set above. If 1, means current PE is relay, forward it eastward.
+        if (ne_rel != 0) 
+        { 
+            net_e_relay_word(data);     // Transmit data eastward
+        }
+
+        
+        ne_rem = n_tot - 1;     // Since header already handled, remaining = n_tot - 1 words
+        
+        
+        // ALl words received? And current PE is the destination?? Process it.
+        if (ne_rem == 0) 
+        {
+            if (ne_rel == 0)        // current PE is the destination
+            { 
+                net_e_dispatch(); // Process the current packet: After a full packet is parsed, it handles it by ne_tag: run sigma or delta processing, or count forward/reverse sentinels and trigger the level-sync checks.
+            }
+        }
+        return;
+    }
+
+
+    // ---- If the payload is a body and not a header
+
+    ne_rem -= 1;        // Consumed one word of the packet
+
+    // From header, we know that current PE is not the destination
+    if (ne_rel != 0) 
+    {
+        net_e_relay_word(data);     // Transmit data eastward
+    } 
+    
+    // If we know that the current PE is the destination
+    // Add payload in the ne_pld[] and move pointer to next index
+    else 
+    {
+        ne_pld[ne_pld_len] = data;  
+        ne_pld_len += 1;
+    }
+
+    // You are the cosumer, all the words in the payload have been received. Full message is ready. Call the net_e_dispatch() to process: sigma or delata accumulation
+    if (ne_rem == 0 and ne_rel == 0) 
+    {
+        net_e_dispatch();
+    }
+}
+
+
+// Similar to above but for west
+task net_w_recv_task(data: u32) void 
+{
+    if (nw_rem == 0)
+    {
+        const n_tot = @as(i32, (data >> 8) & 0xFF);
+        const dest  = @as(i32, (data >> 16) & 0xFF);
+        nw_tag = @as(i32, (data >> 24) & 0xFF);
+        nw_rel = if (dest != my_pe_x) 1 else 0;
+        nw_pld_len = 0;
+        
+        if (nw_rel != 0) 
+        { 
+            net_w_relay_word(data); 
+        }
+        
+        nw_rem = n_tot - 1;
+        
+        if (nw_rem == 0) 
+        {
+            if (nw_rel == 0) { net_w_dispatch(); }
+        }
+        return;
+    }
+
+    nw_rem -= 1;
+
+    if (nw_rel != 0) 
+    {
+        net_w_relay_word(data);
+    } 
+
+    else 
+    {
+        nw_pld[nw_pld_len] = data;
+        nw_pld_len += 1;
+    }
+
+    if (nw_rem == 0 and nw_rel == 0) 
+    {
+        net_w_dispatch();
+    }
+}
+
+
+
+
+// ------------------------------------------------------------------
+// Reduce recv tasks
+// -------------------------------------------------------------------------
+
+// Callback function called everytime a word is received in the red_e_recv color
+// Fills reduce_recv_buf with the next 2 * BATCH_SIZE incoming f32 words (as i32);
+// when the buffer is full, sets reduce_chunk_ready and calls check_reduce_p1_recv() in the P1 reduce phases.
+task red_e_recv_task(data: u32) void 
+{
+    if (red_e_recv_idx < 2 * BATCH_SIZE) 
+    {
+        reduce_recv_buf[red_e_recv_idx] = @bitcast(i32, data);
+        red_e_recv_idx += 1;
+    }
+    
+    if (red_e_recv_idx >= 2 * BATCH_SIZE) 
+    {
+        reduce_chunk_ready = 1;
+
+        // PH_REDUCE_P1: After a forward level, run phase 1 of the all-PE max/or-style reduce (east hop of the same reduce chain)
+        // PH_RBAR_P1: After a reverse level, run that same reduce phase-1 again, but with zeros — it’s a barrier so everyone finishes the round before the next reverse_level step, not a real BFS data reduce
+        if (sm_phase == PH_REDUCE_P1 or sm_phase == PH_RBAR_P1) 
+        {
+            check_reduce_p1_recv();     // Advance FSM: If the phase 1 reduce message is fully received (reduce_chunk_ready == 1), it @activates advance_task so the main state machine can continue.
+        }
+    }
+}
+
+// Similar to above but for west
+task red_w_recv_task(data: u32) void 
+{
+    if (my_pe_x > 0) 
+    {
+        red_w_relay_word(data);
+    }
+    if (red_w_recv_idx < 2 * BATCH_SIZE) 
+    {
+        reduce_recv_buf[red_w_recv_idx] = @bitcast(i32, data);
+        red_w_recv_idx += 1;
+    }
+    if (red_w_recv_idx >= 2 * BATCH_SIZE) 
+    {
+        reduce_chunk_ready = 1;
+        if (sm_phase == PH_REDUCE_P2 or sm_phase == PH_RBAR_P2) 
+        {
+            check_reduce_p2_recv();     // Advance FSM
+        }
+    }
+}
+
+
+// ------------------------------------------------------------------
+// Sentinel sync checks — activate advance when BOTH conditions met
+// -------------------------------------------------------------------------
+
+// When forward traffic has finished flushing and this PE has received every expected forward sentinel, 
+// and were still waiting in PH_FWD_WAIT_SENT, it wakes advance_task so the state machine can run the next step (the reduce).
+fn check_fwd_sentinel_sync() void 
+{
+    // Forward-barrier progress: how many sentinels arrived vs. how many we're still waiting on.
+    // @printf("PE %d: fwd_sent_check  flushed=%d  got=%d/%d  phase=%d\n", my_pe_x, fwd_sent_flushed, fwd_sentinel_count, remote_pred_count[0], sm_phase);
+    if (fwd_sent_flushed == 1 and fwd_sentinel_count >= remote_pred_count[0]) 
+    {
+        // State PH_FWD_WAIT_SENT: Waits until every incoming forward sentinel is in (fwd_sentinel_count done), then the machine can go to reduce.
+        if (sm_phase == PH_FWD_WAIT_SENT) 
+        {
+            @activate(advance_task_id);
+        }
+    }
+}
+
+// Advances the state machine when reverse sentinels are done sending and all expected reverse sentinels are received.
+fn check_rev_sentinel_sync() void 
+{
+    if (rev_sent_flushed == 1 and rev_sentinel_count >= remote_pred_count[0]) 
+    {
+        if (sm_phase == PH_REV_WAIT_SENT) 
+        {
+            @activate(advance_task_id);
+        }
+    }
+}
+
+
+// When a full 2 * BATCH_SIZE phase 1 reduce chunk has been read into reduce_recv_buf (reduce_chunk_ready), 
+// it runs advance_task so advance_task can merge it and continue the reduce chain.
+fn check_reduce_p1_recv() void 
+{
+    if (reduce_chunk_ready == 1) 
+    {
+        @activate(advance_task_id);
+    }
+}
+
+
+// When a full 2 * BATCH_SIZE phase 2 reduce block has been received on the west color (reduce_chunk_ready == 1), 
+// it @activates advance_task so the machine can finish the reduce and run process_reduce_result, accumulate / next reverse step, or similar.
+// Wakes the state machine after phase 2 (westbound) reduce data is complete.
+fn check_reduce_p2_recv() void 
+{
+    if (reduce_chunk_ready == 1) 
+    {
+        @activate(advance_task_id);
+    }
+}
+
+// ------------------------------------------------------------------
+// Resumable forward BFS level computation
+// Uses while loops to allow pausing mid-edge-list when buffers fill.
+// -------------------------------------------------------------------------
+
+// Below are bookmarks for the forward BFS work so it can be stopped and continued (flush buffer) in the middle 
+// cfl: compute forward level
+var cfl_b:    i32 = 0;      // Which batch the nested loops are on
+var cfl_vi:   i32 = 0;      // which local vertex index in 0 .. VERTICES_PER_PE-1 you’re on inside that batch
+var cfl_e:    i32 = 0;      // which edge index in row_ptr[vi] .. row_ptr[vi+1]-1 you’re on for that vertex (spreading to neighbors for this frontier level).
+var cfl_done: i32 = 0;      // cfl_done — set when all of that work for the level is finished (no more frontier edges to process without starting the flush/sentinel path).
+
+// Initialize all the variables for the forward level
+fn compute_fwd_level_init() void 
+{
+    for (@range(i32, BATCH_SIZE)) |b| 
+    {
+        new_vertex_found[b] = 0;
+    }
+
+    fwd_sentinel_count = 0;
+    fwd_sent_flushed = 0;
+    cfl_b = 0;
+    cfl_vi = 0;
+    cfl_e = 0;
+    cfl_done = 0;
+}
+
+
+
+// What it does: One pass over the forward frontier at current_level: for each batch b and local vertex vi on that level, walk CSR edges and either update local neighbors or queue a remote sigma (3 words) into east_buf / west_buf.
+// Resume: cfl_b, cfl_vi, cfl_e = where to continue if the function returns early (buffers almost full: need 3 free words). cfl_done = 1 only if it finishes the full nested loops.
+// Local neighbor: If global w is in [pe_base_id, pe_base_id+pe_num_vertices): set level to current_level+1 if new; add sigma[vi] into sigma[wi] if wi is on the next level.
+// Remote neighbor: find_owner_pe(w) + buffer_sigma_msg ( east vs west by comparing dest_x to my_pe_x ).
+// Start: Sets east_len = west_len = 0 so this run appends to empty length counters (caller handles flush/phase around this).
+
+fn compute_fwd_level_resume() void   
+{
+    east_len = 0;
+    west_len = 0;
+
+    var b: i32 = cfl_b;     // Initialize b to cfl_b. i32 type. Initally this holds 0
+
+    // Iterate all the batches
+    while (b < BATCH_SIZE) 
+    {
+        var vi: i32 = if (b == cfl_b) cfl_vi else 0;        // If we are picking up batch after a pause, resume vi with the saved state of cfl_vi
+
+        while (vi < VERTICES_PER_PE) 
+        {
+            if (level[b * VERTICES_PER_PE + vi] == current_level)       // level[b][vi] == current_level
+            {
+                const e_start = row_ptr[vi];
+                const e_end   = row_ptr[vi + 1];
+                var e: i32 = if (b == cfl_b and vi == cfl_vi) cfl_e else e_start;       // ** Pause and continue after restore
+
+                while (e < e_end) 
+                {
+                    const w = col_idx[e];
+
+                    // If local vertex
+                    if (w >= pe_base_id[0] and w < pe_base_id[0] + pe_num_vertices[0]) 
+                    {
+                        const wi = w - pe_base_id[0];
+
+                        // If undiscovered vertex, update the level of the new vertex, mark new_vertex_found flag to 1, update local_max_level
+                        if (level[b * VERTICES_PER_PE + wi] == -1) 
+                        {
+                            level[b * VERTICES_PER_PE + wi] = current_level + 1;
+                            new_vertex_found[b] = 1;
+                            if (current_level + 1 > local_max_level[b]) 
+                            {
+                                local_max_level[b] = current_level + 1;
+                            }
+                        }
+
+                        // If vertex wi is in the next level, update sigma based on formula
+                        if (level[b * VERTICES_PER_PE + wi] == current_level + 1) 
+                        {
+                            sigma[b * VERTICES_PER_PE + wi] += sigma[b * VERTICES_PER_PE + vi];
+                        }
+                    } 
+
+                    // If neigbor wi is remote
+                    else 
+                    {
+                        // If the east or west buffer cant fit 3 words fully: SAVE STATE (b, vi, e) in (cfl_b, cfl_vi, cfl_e), and return
+                        if (east_len + 3 >= FLUSH_BUF or west_len + 3 >= FLUSH_BUF) 
+                        {
+                            cfl_b = b;
+                            cfl_vi = vi;
+                            cfl_e = e;
+                            return;
+                        }
+
+                        // Else if the buffer can fit the 3 words: Find the destination PE x, and queue a 3 word message to that PE: b, w, sigma[b][vi]
+                        const dest_x = find_owner_pe(w);
+                        buffer_sigma_msg(dest_x, b, w, sigma[b * VERTICES_PER_PE + vi]);
+                    }
+
+                    e += 1;
+                }
+            }
+
+            vi += 1;    
+        }
+
+        b += 1;
+    }
+
+    cfl_done = 1;       // Mark done
+}
+
+
+
+// ------------------------------------------------------------------
+// Buffer sentinels into east/west bufs (buffers are reused after prior flush)
+// -------------------------------------------------------------------------
+
+// Resets the east/west send buffer lengths, then enqueues/sends a forward end-of-level sentinel to every PE in this PEs remote-successor list.
+fn buffer_fwd_sentinels() void 
+{
+    east_len = 0;
+    west_len = 0;
+
+    // Iterate the remote successorors of current PE
+    for (@range(i32, remote_succ_count[0])) |i| 
+    {
+        // TAG_SFWD: Marks it as forward end-of-level sentinel. remote_succ_ids[i]: The destination PE that should receive the sentinel
+        // This function encodes and sends sentinel message into the east or west buffers
+        buffer_sentinel(TAG_SFWD, remote_succ_ids[i]);
+    }
+}
+
+// ------------------------------------------------------------------
+// Reduce result processing (after both phases complete)
+// -------------------------------------------------------------------------
+
+// After the global reduce, it copies per-batch “any new vertex” and per-batch max level from reduce_buf into new_vertex_found, 
+// any_found, global_max_dist, and local_max_level, then advances current_level by one.
+fn process_reduce_result() void 
+{
+    any_found = 0;
+
+    for (@range(i32, BATCH_SIZE)) |b| 
+    {
+        new_vertex_found[b] = reduce_buf[b];        // **** NOT NEEDED
+
+        // Did even a single batch find a new vertex? Set flag
+        if (reduce_buf[b] != 0) 
+        {
+            any_found = 1;
+        }
+
+        // Use the second half of the reduce buffer to find max_dist distance, in each batch, and store in global_max_dist[b]
+        if (reduce_buf[BATCH_SIZE + b] > global_max_dist[b]) 
+        {
+            global_max_dist[b] = reduce_buf[BATCH_SIZE + b];
+        }
+
+        // For each batch, Store previous level's max_distance to be used for next level
+        local_max_level[b] = reduce_buf[BATCH_SIZE + b];
+    }
+    
+
+    // **** Increase level ***
+    current_level += 1;
+
+    // Result of the global max-reduce: did any PE find a new vertex, and what's the next level.
+    // @printf("PE %d: reduce_result any_found=%d new_level=%d max_dist[0]=%d\n", my_pe_x, any_found, current_level, global_max_dist[0]);
+}
+
+
+// ------------------------------------------------------------------
+// Resumable reverse level computation
+// -------------------------------------------------------------------------
+
+// crl: Compute reverse level
+var crl_b:    i32 = 0;
+var crl_vi:   i32 = 0;
+var crl_pi:   i32 = 0;
+var crl_done: i32 = 0;
+
+
+// Initialize for reversse BFS
+fn compute_rev_level_init() void
+{
+    rev_sentinel_count = 0;
+    rev_sent_flushed = 0;
+
+    for (@range(i32, BATCH_SIZE * MAX_REMOTE_EDGES)) |i|
+    {
+        recv_sigma_w[i] = 0.0;
+        recv_delta_w[i] = 0.0;
+    }
+
+    crl_b = 0;
+    crl_vi = 0;
+    crl_pi = 0;
+    crl_done = 0;
+}
+
+
+// Resumable reverse-pass sender:
+// For each batch b and each local vertex w at reverse_level, it sends w's (sigma, delta) to all remote predecessor PEs. 
+// If buffers fill up, it saves (b, wi, pi) and returns early; on the next call it picks up exactly where it left off. 
+// Sets crl_done = 1 when everything is sent.
+fn compute_rev_level_resume() void
+{
+    east_len = 0;
+    west_len = 0;
+
+    var b: i32 = crl_b;
+    while (b < BATCH_SIZE)
+    {
+        var wi: i32 = if (b == crl_b) crl_vi else 0;
+        while (wi < VERTICES_PER_PE)
+        {
+            // If level[b][wi] == reverse_level
+            if (level[b * VERTICES_PER_PE + wi] == reverse_level)
+            {
+                const w_global = pe_base_id[0] + wi;
+                const s_w = sigma[b * VERTICES_PER_PE + wi];
+                const d_w = delta[b * VERTICES_PER_PE + wi];
+                
+                // Predececssor node pi: If resuming from saved spot: pi = crl_pi, otherwise start fresh from 0
+                var pi: i32 = if (b == crl_b and wi == crl_vi) crl_pi else 0;
+                
+                // Iterate all the remote predecessors to current PE: remote_pred_count[0] total number of remote predecessors
+                while (pi < remote_pred_count[0])
+                {
+                    // If the buffers dont have space for 4 more words, save state
+                    if (east_len + 4 >= FLUSH_BUF or west_len + 4 >= FLUSH_BUF)
+                    {
+                        crl_b = b;      // Batch 
+                        crl_vi = wi;    // Vertex 
+                        crl_pi = pi;    // Predecessor
+                        return;
+                    }
+
+                    // Otherwise: Send message to the remote PE with vertex pi remote_pred_ids[pi], for batch b. It carries w_global's sigma and delta : s_w and d_w
+                    buffer_delta_msg(remote_pred_ids[pi], b, w_global, s_w, d_w);
+
+                    pi += 1;
+                }
+            }
+            wi += 1;
+        }
+        b += 1;
+    }
+    crl_done = 1;
+}
+
+
+// Clear buffer and then sends a reverse-phase end-of-level sentinel (TAG_SREV) to every remote predecessor PE (remote_pred_ids[i])
+fn buffer_rev_sentinels() void
+{
+    east_len = 0;
+    west_len = 0;
+    for (@range(i32, remote_pred_count[0])) |i|
+    {
+        buffer_sentinel(TAG_SREV, remote_pred_ids[i]);
+    }
+}
+
+fn accumulate_delta() void
+{
+    for (@range(i32, BATCH_SIZE)) |b|
+    {
+        for (@range(i32, VERTICES_PER_PE)) |vi|
+        {
+            if (level[b * VERTICES_PER_PE + vi] == reverse_level - 1)
+            {
+                const e_start = row_ptr[vi];
+                const e_end   = row_ptr[vi + 1];
+                for (@range(i32, e_end - e_start)) |ei|
+                {
+                    const e = e_start + ei;
+                    const w = col_idx[e];
+
+                    // If w is local vertex
+                    if (w >= pe_base_id[0] and w < pe_base_id[0] + pe_num_vertices[0])
+                    {
+                        const wi = w - pe_base_id[0];
+
+                        // level[b][wi] 
+                        if (level[b * VERTICES_PER_PE + wi] == reverse_level)
+                        {
+                            if (sigma[b * VERTICES_PER_PE + wi] != 0.0)
+                            {
+                                delta[b * VERTICES_PER_PE + vi] +=
+                                    (sigma[b * VERTICES_PER_PE + vi] / sigma[b * VERTICES_PER_PE + wi])
+                                    * (1.0 + delta[b * VERTICES_PER_PE + wi]);
+                            }
+                        }
+                    }
+
+                    // Else If the neighbor is remote: Receive sigma and delta values from their neighbor slots
+                    else
+                    {
+                        const slot = remote_nbr_idx[e];     // The slot which holds the neighbor connected through edge e
+
+                        if (slot >= 0 and slot < MAX_REMOTE_EDGES)      // Bad read check
+                        {
+                            const sw = recv_sigma_w[b * MAX_REMOTE_EDGES + slot];       // recv_sigma_w[b][slot] 
+                            const dw = recv_delta_w[b * MAX_REMOTE_EDGES + slot];       // recv_delta_w[b][slot]
+                            
+                            if (sw != 0.0)
+                            {
+                                delta[b * VERTICES_PER_PE + vi] += (sigma[b * VERTICES_PER_PE + vi] / sw) * (1.0 + dw);
+                            }
+                        }
+                    }
+                }
+
+
+
+                // Accumulate bc[vi], as long as v_global is not the source of the current batch
+                const v_global = pe_base_id[0] + vi;
+                if (v_global != src_ids[b])
+                {
+                    bc[vi] += delta[b * VERTICES_PER_PE + vi];
+                    // Per-vertex BC update during the reverse pass — running total at vertex vi.
+                    // @printf("PE %d: bc[%d] += %f -> bc=%f  (b=%d rev_lv=%d)\n", my_pe_x, vi, delta[b * VERTICES_PER_PE + vi], bc[vi], b, reverse_level);
+                }
+            }
+        }
+    }
+}
+
+
+
+
+// ------------------------------------------------------------------
+// Reduce helpers — reset recv state
+// -------------------------------------------------------------------------
+
+// Resets reduce-phase receive state 
+fn reduce_reset_recv() void 
+{
+    // The reduce collective sends 2 * BATCH_SIZE words across PEs. These three variables track the receiving side of that
+    red_e_recv_idx  = 0;       // Counter: how many words have I received from the east, so far. Used in red_e_recv_task
+    red_w_recv_idx = 0;                 // Same as red_e_recv_idx, but for west. How many words received from west. Used in red_w_recv_task
+    reduce_chunk_ready = 0;       // Set to 1, by east or west receive task, when the receive index is 2 * BATCH_SIZE
+}
+
+
+// Start reduce phase-1:
+// Leftmost PE sends east
+// All other PEs wait until reduce_chunk_ready == 1, then activate advance_task. One PE by one PE, left to right
+// FOr non-leftmost PEs: This function changes the FSM state to the next state PH_RBAR_P1, when red_e_recv_task gets all the words and reduce_chunk_ready = 1, 
+fn start_reduce_phase1() void 
+{
+    // RACE CONDITION: FAST PATH: The chunk may have already arrived before start_reduce_phase1() was called, so this check self-activates to avoid stalling when red_e_recv_task's earlier activate was "missed."
+    // Advance state if reduce receive is done. All PEs other than the left most
+    // If chunk is not ready, this function jsut goes to sleep and the red_e_recv_task will change to next staet and move FSM forward to PH_RBAR_P1 step
+    if (my_pe_x > 0) 
+    {
+        // The reduce_chunk_ready is checked and set by the callback function red_e_recv_task (Auto called Whenever a word is received on the red_e_recv color in any of the PE)
+        // When the reduce_chunk_ready is set by the red_e_recv_task, it ativates the advance_task_id automoatically, making the FSM come to this function again
+        if (reduce_chunk_ready == 1) 
+        {
+            @activate(advance_task_id);
+        }
+    }
+
+    // Call flush-east if it is a PE that is not right most. If right most PE, advance the state.
+    else 
+    {
+        // Corner case check: Check if this is not the only PE in the grid
+        if (my_pe_x < P - 1) 
+        {
+            flush_reduce_east();
+        }
+
+        else 
+        {
+            @activate(advance_task_id);
+        }
+    }
+}
+
+
+// It starts reduce phase-2:
+// Resets receive counters/flag for a new phase.
+// Rightmost PE starts westward send via flush_reduce_west().
+// Other PEs wait for incoming phase-2 chunk; once receive completes, recv path activates advance_task
+fn start_reduce_phase2() void 
+{
+    red_e_recv_idx  = 0;
+    red_w_recv_idx = 0;
+    reduce_chunk_ready = 0;
+    
+    if (my_pe_x == P - 1) 
+    {
+        flush_reduce_west();
+    }
+
+    else 
+    {
+        // RACE Condition fast path: The chunk may have already arrived before start_reduce_phase2() was called, so this check self-activates to avoid stalling when red_e_recv_task's earlier activate was "missed."
+        // The reduce_chunk_ready is chedcked and set by the callback function red_e_recv_task (Auto called Whenever a word is received on the red_e_recv color in any of the PE)
+        if (reduce_chunk_ready == 1) 
+        {
+            @activate(advance_task_id);
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Batch initialisation
+// -------------------------------------------------------------------------
+fn init_batch() void
+{
+    // Initialize sigma[], level[] and delta[] for all vertices of all batches
+    for (@range(i32, BATCH_SIZE)) |b|
+    {
+        for (@range(i32, VERTICES_PER_PE)) |i|
+        {
+            sigma[b * VERTICES_PER_PE + i] = 0.0;
+            level[b * VERTICES_PER_PE + i] = -1;
+            delta[b * VERTICES_PER_PE + i] = 0.0;
+        }
+        new_vertex_found[b] = 0;
+        local_max_level[b]  = 0;
+        global_max_dist[b]  = 0;
+    }
+
+    // Initialize values for the sources of each of the batches
+    for (@range(i32, BATCH_SIZE)) |b|
+    {
+        const src = src_ids[b];
+
+        if (src >= pe_base_id[0] and src < pe_base_id[0] + pe_num_vertices[0])
+        {
+            const local_src = src - pe_base_id[0];
+            sigma[b * VERTICES_PER_PE + local_src] = 1.0;
+            level[b * VERTICES_PER_PE + local_src] = 0;
+        }
+    }
+
+    current_level = 0;
+    any_found = 1;
+
+    // Sources for this batch and which ones this PE actually owns.
+    // @printf("PE %d: init_batch src[0]=%d src[1]=%d  base=%d nv=%d\n", my_pe_x, src_ids[0], src_ids[1], pe_base_id[0], pe_num_vertices[0]);
+
+    reduce_reset_recv();    // Clear reduce receive states bookkeeping
+}
+
+// ===================================================================
+// Main state machine — advance_task
+// ========================================================
+task advance_task() void
+{
+    // Single line per FSM tick — the cleanest way to follow the whole state machine.
+    // @printf("PE %d: ADV  phase=%d  fwd_lv=%d rev_lv=%d  cfl_done=%d crl_done=%d  fwd_sent=%d/%d rev_sent=%d/%d\n", my_pe_x, sm_phase, current_level, reverse_level, cfl_done, crl_done, fwd_sentinel_count, remote_pred_count[0], rev_sentinel_count, remote_pred_count[0]);
+
+    // --- Incremental forward compute: fill buffers, flush, loop back ---
+
+    // Run forward BFS, fill send buffers, then flush east
+    if (sm_phase == PH_FWD_COMPUTE)
+    {
+        compute_fwd_level_resume();
+        sm_phase = PH_FWD_FLUSH_E;
+        flush_east();
+    }
+
+    // East flush done; now flush west
+    else if (sm_phase == PH_FWD_FLUSH_E)
+    {
+        sm_phase = PH_FWD_FLUSH_W;
+        flush_west();
+    }
+
+    // cfl: Compute forward level
+    // West flush done; if more work remains loop back, else send forward sentinels
+    else if (sm_phase == PH_FWD_FLUSH_W)
+    {
+        if (cfl_done == 0)
+        {
+            sm_phase = PH_FWD_COMPUTE;
+            @activate(advance_task_id);
+        }
+        else
+        {
+            buffer_fwd_sentinels();
+            sm_phase = PH_FWD_SENT_E;
+            flush_east();
+        }
+    }
+    
+    // Forward sentinel east flush done; flush west
+    else if (sm_phase == PH_FWD_SENT_E)
+    {
+        sm_phase = PH_FWD_SENT_W;
+        flush_west();
+    }
+
+    // Forward sentinels fully flushed; if all incoming sentinels already arrived, start reduce
+    else if (sm_phase == PH_FWD_SENT_W)
+    {
+        fwd_sent_flushed = 1;       // Mark that this PE has finished sending its forward sentinels
+        sm_phase = PH_FWD_WAIT_SENT;
+
+        // If sentinels received from all remote predecessors, start reduce
+        if (remote_pred_count[0] == 0 or fwd_sentinel_count >= remote_pred_count[0])
+        {
+            sm_phase = PH_REDUCE_P1;
+
+            // Load the reduce buffers from the new_vertex_found[] ([0 : BATCH_SIZE-1]) and local_max_level[] ([BATCH_SIZE : 2*BATCH_SIZE-1]) arrays
+            for (@range(i32, BATCH_SIZE)) |b|
+            {
+                reduce_buf[b]              = new_vertex_found[b];
+                reduce_buf[BATCH_SIZE + b] = local_max_level[b];
+            }
+
+            // Start the reduce
+            start_reduce_phase1();
+        }
+    }
+
+    // All incoming forward sentinels received while waiting; pack reduce_buf and start reduce
+    else if (sm_phase == PH_FWD_WAIT_SENT)
+    {
+        sm_phase = PH_REDUCE_P1;
+        for (@range(i32, BATCH_SIZE)) |b|
+        {
+            reduce_buf[b]              = new_vertex_found[b];
+            reduce_buf[BATCH_SIZE + b] = local_max_level[b];
+        }
+        start_reduce_phase1();
+
+    }
+
+    // Reduce phase 1: sweep east, max-merging new_vertex_found and local_max_level across PEs
+    else if (sm_phase == PH_REDUCE_P1)
+    {
+        // IF not left most PE: Merge reduce and flush east
+        if (my_pe_x > 0)
+        {
+            for (@range(i32, 2 * BATCH_SIZE)) |i|
+            {   
+                // reduce_recv_buf[] filled by receive task while in reduce phase 1 (eastward sweep). It is filled by left PE.
+                // The reduce_recv_buf[] are filled by callback functions red_w_recv_task and red_e_recv_task tasks
+                // Reduce the values received from left PE and the values in the current PE, store in reduce_buf[].
+                if (reduce_recv_buf[i] > reduce_buf[i])
+                {
+                    reduce_buf[i] = reduce_recv_buf[i];
+                }
+            }
+
+            // The new reduced reduce_buf[] is passed on to the PE in the right
+            if (my_pe_x < P - 1)
+            {
+                // Transition state BEFORE the async flush so the completion-callback
+                // re-activation of advance_task lands in PH_REDUCE_P2 (not back here).
+                // Also reset receive bookkeeping so the next chunk (west-coming P2 data)
+                // starts cleanly. PH_REDUCE_P2 has a guard that waits for that chunk.
+                sm_phase = PH_REDUCE_P2;
+                red_e_recv_idx = 0;
+                red_w_recv_idx = 0;
+                reduce_chunk_ready = 0;
+                flush_reduce_east();
+                return;
+            }
+        }
+        sm_phase = PH_REDUCE_P2;
+        start_reduce_phase2();
+    }
+
+    // Reduce phase 2: Right to left: The rightmost PE has the fully reduced reduce_buf[]. This is just broadcasted from the right most PE to all the PEs in the left.
+    // Reduce phase 2: rightmost PE broadcasts result west; apply result, then continue or switch to reverse
+    else if (sm_phase == PH_REDUCE_P2)
+    {
+        // Non-rightmost PEs must wait until the west-coming chunk has fully arrived.
+        // Without this guard, the activation triggered by our own east-flush completion
+        // would prematurely run this branch with stale reduce_recv_buf data.
+        if (my_pe_x != P - 1 and reduce_chunk_ready == 0)
+        {
+            return;
+        }
+
+        // For all PEs that are not the rightmost, copy the reduced buffer passed on to the left by the PE on the right through reduce_recv_buf[]
+        if (my_pe_x != P - 1)
+        {
+            for (@range(i32, 2 * BATCH_SIZE)) |i|
+            {
+                reduce_buf[i] = reduce_recv_buf[i];
+            }
+        }
+
+        reduce_reset_recv();        // Clear receive state so as to prepare for any next reduce
+        process_reduce_result();    // Unpack the gloablly reduced values from reduce_buf into any_found, global_max_dist, and local_max_level
+
+        // If new vertices found, initialize and run the next forward BFS level
+        if (any_found != 0)
+        {
+            compute_fwd_level_init();
+            sm_phase = PH_FWD_COMPUTE;
+            @activate(advance_task_id);
+        }
+
+        // Forward BFS is finished, start reverse BFS
+        else
+        {
+            // Find the max among global_max_dist[]. Thats the deepest BFS level reached
+            var max_bfs_level: i32 = 0;
+            for (@range(i32, BATCH_SIZE)) |b|
+            {
+                if (global_max_dist[b] > max_bfs_level)
+                {
+                    max_bfs_level = global_max_dist[b];
+                }
+            }
+
+            // Set the reverse level to the maximum level reached in forward BFS, and initialize and perform reverse BFS from the max level
+            // @printf("PE %d: fwd done, starting rev BFS max_bfs_level=%d\n", my_pe_x, max_bfs_level);
+            reverse_level = max_bfs_level;
+            if (reverse_level >= 1)
+            {
+                compute_rev_level_init();
+                sm_phase = PH_REV_COMPUTE;
+                @activate(advance_task_id);
+            }
+
+            // If reverse level < 1, just exit
+            else
+            {
+                @activate(exit_task_id);
+            }
+        }
+    }
+
+    // --- Incremental reverse compute: fill buffers, flush, loop back ---
+
+    // Send each frontier vertex's (sigma, delta) to remote predecessors east, flush east
+    else if (sm_phase == PH_REV_COMPUTE)
+    {
+        compute_rev_level_resume();
+        sm_phase = PH_REV_FLUSH_E;
+        flush_east();
+
+    }
+
+    // Reverse east flush done; flush the sigma and delta values from west buffer westwards
+    else if (sm_phase == PH_REV_FLUSH_E)
+    {
+        sm_phase = PH_REV_FLUSH_W;
+        flush_west();
+
+    }
+
+    // Reverse west flush done; if more work remains loop back, else send reverse sentinels
+    else if (sm_phase == PH_REV_FLUSH_W)
+    {
+        // Reverse send work is not done, change state and re-run PH_REV_COMPUTE state
+        if (crl_done == 0)
+        {
+            sm_phase = PH_REV_COMPUTE;
+            @activate(advance_task_id);
+        }
+
+        // All reverse messages for this level are queued, switch to next state, buffer sentinels and flush east
+        else
+        {
+            buffer_rev_sentinels();
+            sm_phase = PH_REV_SENT_E;
+            flush_east();
+        }
+
+    }
+
+    // Reverse sentinel east flush done; flush west also
+    else if (sm_phase == PH_REV_SENT_E)
+    {
+        sm_phase = PH_REV_SENT_W;
+        flush_west();
+
+    }
+
+    // Reverse sentinels fully flushed; if all incoming sentinels arrived, accumulate delta and start barrier reduce
+    else if (sm_phase == PH_REV_SENT_W)
+    {
+        rev_sent_flushed = 1;   // This PE has finished sending its reverse sentinels
+
+        sm_phase = PH_REV_WAIT_SENT;    // Now wait until incoming reverse sentinels match what we expect
+
+        // If we have received all the sentinels from remote predecessors rev_sentinel_count == remote_pred_count[0]
+        if (remote_pred_count[0] == 0 or rev_sentinel_count >= remote_pred_count[0])
+        {
+            accumulate_delta();     // Use received sigma and delta values to update local delta / BC
+            
+            // Clear up the reduce_buf[] for barrier reduce
+            for (@range(i32, 2 * BATCH_SIZE)) |i|
+            {
+                reduce_buf[i] = 0;
+            }
+
+            sm_phase = PH_RBAR_P1;   // Reverse barrier phase 1 phase   
+            start_reduce_phase1();      // Starts reduce phase 1 : Eastward sweep of the collective
+        }
+
+    }
+
+    // All incoming reverse sentinels received while waiting; accumulate delta and start barrier reduce
+    // Triggered by check_rev_sentinel_sync(), when it has received all the words
+    else if (sm_phase == PH_REV_WAIT_SENT)
+    {
+        accumulate_delta();
+
+        // Prepare dummy empty reduce buffer propagated for barrier 
+        for (@range(i32, 2 * BATCH_SIZE)) |i|
+        {
+            reduce_buf[i] = 0;
+        }
+        sm_phase = PH_RBAR_P1;
+        start_reduce_phase1();
+
+    }
+
+    // Barrier reduce phase 1: sweep east to synchronize all PEs before advancing reverse level
+    // Phase 1 of the barrier reduce: max-merge with the west, send east if youre not the rightmost PE; the rightmost PE then starts phase 2. Everyone stays in lockstep even though the buffer was zeroed.
+    else if (sm_phase == PH_RBAR_P1)
+    {
+        // All the PEs other than the left-most
+        if (my_pe_x > 0)
+        {
+            // Dummy reduce, they are all 0s. We do this just as a dummy barrier.
+            // For each of the 2 * BATCH_SIZE entries, it keeps the larger of what this PE has (reduce_buf[i]) and what came from the west (reduce_recv_buf[i]). This is the merge step in the max-reduce.
+            for (@range(i32, 2 * BATCH_SIZE)) |i|
+            {
+                if (reduce_recv_buf[i] > reduce_buf[i])
+                {
+                    reduce_buf[i] = reduce_recv_buf[i];
+                }
+            }
+
+            // If this isnt the rightmost PE, send above merged reduce_buf[] values east and stop. 
+            if (my_pe_x < P - 1)
+            {
+                // Same pattern as PH_REDUCE_P1: transition + reset BEFORE the async flush
+                // so the completion callback lands in PH_RBAR_P2, which has a wait guard.
+                sm_phase = PH_RBAR_P2;
+                red_e_recv_idx = 0;
+                red_w_recv_idx = 0;
+                reduce_chunk_ready = 0;
+                flush_reduce_east();
+                return;
+            }
+        }
+
+        // Change state to reverse barrier phase 2 and start reduce for phase 2
+        sm_phase = PH_RBAR_P2;
+        start_reduce_phase2();
+
+    }
+
+    // Barrier reduce phase 2: decrement reverse_level and start next reverse level, or exit
+    // Left broadcast
+    else if (sm_phase == PH_RBAR_P2)
+    {
+        // Non-rightmost PEs must wait for the west-coming chunk before copying.
+        if (my_pe_x != P - 1 and reduce_chunk_ready == 0)
+        {
+            return;
+        }
+
+        // Non - right most PEs copy the final vector from reduce_recv_buf[] into reduce_buf[]
+        if (my_pe_x != P - 1)
+        {
+            for (@range(i32, 2 * BATCH_SIZE)) |i|
+            {
+                reduce_buf[i] = reduce_recv_buf[i];
+            }
+        }
+        reduce_reset_recv();    // Clears recv state for next collective. Used by red_e_recv_task and red_w_recv_task
+
+        // Reduce level one by one, count down BFS level, and trigger reverse compute again, till level becomes 0
+        reverse_level -= 1;
+        if (reverse_level >= 1)
+        {
+            compute_rev_level_init();
+            sm_phase = PH_REV_COMPUTE;
+            @activate(advance_task_id);
+        }
+        else
+        {
+            @activate(exit_task_id);
+        }
+    }
+}
+
+
+
+// ------------------------------------------------------------------
+// Host entry points
+// -------------------------------------------------------------------------
+task exit_task() void {
+    // Confirms the batch finished and lets you spot-check this PE's local bc[] before D2H.
+    // @printf("PE %d: EXIT  bc[0]=%f bc[1]=%f  fwd_lv=%d max_dist[0]=%d\n", my_pe_x, bc[0], bc[1], current_level, global_max_dist[0]);
+    sys_mod.unblock_cmd_stream();
+}
+
+fn run_init() void {
+    for (@range(i32, VERTICES_PER_PE)) |vi| {
+        bc[vi] = 0.0;
+    }
+    sys_mod.unblock_cmd_stream();
+}
+
+fn run_batch() void {
+    init_batch();
+    compute_fwd_level_init();
+    sm_phase = PH_FWD_COMPUTE;
+    @activate(advance_task_id);
+}
+
+// ------------------------------------------------------------------
+// comptime
+// -------------------------------------------------------------------------
+comptime {
+    @bind_local_task(exit_task, exit_task_id);
+    @bind_local_task(advance_task, advance_task_id);
+    @bind_data_task(net_e_recv_task, net_e_task_id);
+    @bind_data_task(net_w_recv_task, net_w_task_id);
+    @bind_data_task(red_e_recv_task, red_e_task_id);
+    @bind_data_task(red_w_recv_task, red_w_task_id);
+
+    if (@is_arch("wse3")) {
+        @initialize_queue(iq_net_e, .{ .color = C_NET_E_IN  });
+        @initialize_queue(oq_net_e, .{ .color = C_NET_E_OUT });
+        @initialize_queue(oq_net_e_relay, .{ .color = C_NET_E_OUT });
+        @initialize_queue(iq_net_w, .{ .color = C_NET_W_IN  });
+        @initialize_queue(oq_net_w, .{ .color = C_NET_W_OUT });
+        @initialize_queue(oq_net_w_relay, .{ .color = C_NET_W_OUT });
+        @initialize_queue(iq_red_e, .{ .color = C_RED_E_IN  });
+        @initialize_queue(oq_red_e, .{ .color = C_RED_E_OUT });
+        @initialize_queue(iq_red_w, .{ .color = C_RED_W_IN  });
+        @initialize_queue(oq_red_w, .{ .color = C_RED_W_OUT });
+    }
+
+    @export_symbol(sym_pe_base_id,        "pe_base_id");
+    @export_symbol(sym_pe_num_vertices,   "pe_num_vertices");
+    @export_symbol(sym_partition_bounds,  "partition_bounds");
+    @export_symbol(sym_row_ptr,           "row_ptr");
+    @export_symbol(sym_col_idx,           "col_idx");
+    @export_symbol(sym_remote_succ_ids,   "remote_succ_ids");
+    @export_symbol(sym_remote_succ_count, "remote_succ_count");
+    @export_symbol(sym_remote_pred_ids,   "remote_pred_ids");
+    @export_symbol(sym_remote_pred_count, "remote_pred_count");
+    @export_symbol(sym_remote_nbr_idx,    "remote_nbr_idx");
+    @export_symbol(sym_src_ids,           "src_ids");
+    @export_symbol(sym_bc,                "bc");
+
+    @export_symbol(run_init);
+    @export_symbol(run_batch);
+}
