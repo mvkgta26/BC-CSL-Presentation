@@ -1,5 +1,8 @@
 // layout.csl: PE strip
 
+
+
+
 // Architecture: 1×P strip of PEs.
 // Edge-balanced partitioning: each PE owns a contiguous range of vertices
 // PE p owns global vertices [partition_bounds[p], partition_bounds[p+1]).
